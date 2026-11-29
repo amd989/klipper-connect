@@ -270,6 +270,15 @@ def _gate_value(mmu: Dict[str, Any], key: str, gate: int) -> Any:
     return values[gate] if gate < len(values) else None
 
 
+def slot_materials(mmu: Dict[str, Any]) -> List[str]:
+    """Material in each of Connect's slots; "" for an empty gate or one
+    with no material set."""
+    gates = min(int(mmu.get("num_gates") or MMU_SLOTS), MMU_SLOTS)
+    return [("" if _gate_value(mmu, "gate_status", gate) == GATE_EMPTY
+             else _gate_value(mmu, "gate_material", gate) or "")
+            for gate in range(gates)]
+
+
 def active_gate_material(mmu: Dict[str, Any]) -> Optional[str]:
     slot = active_slot(mmu) if mmu_enabled(mmu) else 0
     if not slot:
@@ -323,11 +332,9 @@ def build_slot_telemetry(mmu: Dict[str, Any], extruder: Dict[str, Any],
         return None
     active = active_slot(mmu)
     data: Dict[str, Any] = {"active": active, "state": mmu_state_code(mmu)}
-    gates = min(int(mmu.get("num_gates") or MMU_SLOTS), MMU_SLOTS)
-    for gate in range(gates):
-        slot: Dict[str, Any] = {}
-        if _gate_value(mmu, "gate_status", gate) != GATE_EMPTY:
-            slot["material"] = _gate_value(mmu, "gate_material", gate) or None
+    for gate, material in enumerate(slot_materials(mmu)):
+        # Buddy firmware sends "" for a slot with no material
+        slot: Dict[str, Any] = {"material": material}
         if gate + 1 == active:
             slot["temp"] = _round(extruder.get("temperature"))
             slot["fan_hotend"] = _rpm(hotend)

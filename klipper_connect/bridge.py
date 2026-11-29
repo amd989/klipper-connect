@@ -18,7 +18,7 @@ import threading
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from prusa.connect.printer import Printer
 from prusa.connect.printer.command import Command, CommandFailed
@@ -36,7 +36,7 @@ from .downloads import (START_ENCRYPTED_DOWNLOAD, START_INLINE_DOWNLOAD,
 from .moonraker import Moonraker, MoonrakerError
 from .state import (ACTIVE_PRINT_STATES, IN_PRINT, MMU_SLOTS, UNREACHABLE,
                     StateTracker, build_telemetry, mmu_enabled, mmu_error,
-                    mmu_error_code, resample_mesh)
+                    mmu_error_code, resample_mesh, slot_materials)
 
 # How often to refresh things that change slowly (spool, lifetime totals)
 EXTRAS_INTERVAL = 30.0
@@ -72,6 +72,8 @@ class KlipperPrinter(Printer):
 
     nozzle_diameter: Optional[float] = None
     material: Optional[str] = None
+    # Material in each MMU slot (Happy Hare's gates), "" when unknown/empty
+    slot_materials: Optional[List[str]] = None
     # Report like Buddy firmware (MINI) instead of PrusaLink
     buddy: bool = False
     # Events Buddy firmware never sends; Connect answers them with 503
@@ -131,16 +133,26 @@ class KlipperPrinter(Printer):
             info["storages"] = [self._storage_info(name, storage)
                                 for name, storage in
                                 self.fs.storage_dict.items()]
-            # Buddy reports its (single) tool like this
-            tool: Dict[str, Any] = {"high_flow": False, "hardened": False,
-                                    "material": self.material or "---"}
-            if self.nozzle_diameter is not None:
-                tool["nozzle_diameter"] = self.nozzle_diameter
-            info["tools"] = {"1": tool}
+            info["tools"] = self._tools([self.material or ""])
         else:
             info["prusalink"] = self.software
             info["prusa_link"] = self.software
+        if self.mmu_enabled and self.slot_materials:
+            # Buddy firmware with an MMU lists one tool per slot; Connect's
+            # Tools tab shows each slot's material from here
+            info["tools"] = self._tools(self.slot_materials)
         return info
+
+    def _tools(self, materials: List[str]) -> Dict[str, Any]:
+        """Buddy's INFO "tools": one entry per tool or MMU slot."""
+        tools = {}
+        for number, material in enumerate(materials, start=1):
+            tool: Dict[str, Any] = {"high_flow": False, "hardened": False,
+                                    "material": material or "---"}
+            if self.nozzle_diameter is not None:
+                tool["nozzle_diameter"] = self.nozzle_diameter
+            tools[str(number)] = tool
+        return tools
 
     @staticmethod
     def _storage_info(name: str, storage) -> Dict[str, Any]:
@@ -452,6 +464,7 @@ class Bridge:
         p.mmu_type = MMUType.MMU3 if p.mmu_enabled else None
         p.mmu_fw = (machine.get("happy_hare_version")
                     if p.mmu_enabled else None)
+        p.slot_materials = slot_materials(mmu) if p.mmu_enabled else None
         gates = mmu.get("num_gates") or 0
         if p.mmu_enabled and gates > MMU_SLOTS:
             log.warning("The MMU has %d gates; Connect shows the first %d",
@@ -485,11 +498,17 @@ class Bridge:
             self._update_mesh(status["bed_mesh"])
 
         mmu = status.get("mmu", {})
-        if (self.info_sent and klippy_state == "ready"
-                and mmu_enabled(mmu) != self.printer.mmu_enabled):
-            # MMU ENABLE=0/1: Connect shows or hides the MMU
-            log.info("MMU %s", "enabled" if mmu_enabled(mmu) else "disabled")
-            self.info_sent = self.send_info()
+        if self.info_sent and klippy_state == "ready":
+            if mmu_enabled(mmu) != self.printer.mmu_enabled:
+                # MMU ENABLE=0/1: Connect shows or hides the MMU
+                log.info("MMU %s",
+                         "enabled" if mmu_enabled(mmu) else "disabled")
+                self.info_sent = self.send_info()
+            elif (mmu_enabled(mmu)
+                  and slot_materials(mmu) != self.printer.slot_materials):
+                # A gate's filament changed: the slots are in the info
+                log.info("MMU slot materials: %s", slot_materials(mmu))
+                self.info_sent = self.send_info()
         error = mmu_error(mmu)
 
         print_stats = status.get("print_stats", {})

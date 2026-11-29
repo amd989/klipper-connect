@@ -64,7 +64,7 @@ def test_slot_telemetry_idle():
     assert slot["1"] == {"material": "PLA"}
     assert slot["2"] == {"material": "PLA"}
     # Unknown gates (-1) keep whatever material they have: none here
-    assert slot["3"] == {"material": None}
+    assert slot["3"] == {"material": ""}
     assert set(slot) == {"active", "state", "1", "2", "3", "4", "5"}
 
 
@@ -80,7 +80,7 @@ def test_slot_telemetry_loaded():
 def test_empty_gate_has_no_material():
     data = mmu(gate_status=[0, 1, -1, -1, -1])
     slot = build_slot_telemetry(data, EXTRUDER, PART, HOTEND)
-    assert slot["1"] == {}
+    assert slot["1"] == {"material": ""}
 
 
 def test_active_slot():
@@ -174,6 +174,25 @@ def test_info_reports_the_mmu(mmu_bridge):
     data = events(drain(mmu_bridge.printer), Event.INFO)[0].data
     assert data["mmu"] == {"enabled": True, "version": "4.1.0"}
     assert data["slots"] == 5
+    # One tool per slot, like Buddy firmware with an MMU
+    tools = data["tools"]
+    assert sorted(tools) == ["1", "2", "3", "4", "5"]
+    assert tools["1"] == {"material": "PLA", "nozzle_diameter": 0.4,
+                          "high_flow": False, "hardened": False}
+    assert tools["3"]["material"] == "---"
+    assert "prusalink" in data  # still reported as PrusaLink
+
+
+def test_info_resent_when_a_gate_material_changes(mmu_bridge, moonraker):
+    mmu_bridge.poll()
+    drain(mmu_bridge.printer)
+    mmu_bridge.poll()
+    assert not events(drain(mmu_bridge.printer), Event.INFO)
+    moonraker.status["mmu"]["gate_status"][2] = 1
+    moonraker.status["mmu"]["gate_material"][2] = "PETG"
+    mmu_bridge.poll()
+    data = events(drain(mmu_bridge.printer), Event.INFO)[0].data
+    assert data["tools"]["3"]["material"] == "PETG"
 
 
 def test_info_without_an_mmu(bridge):
@@ -181,7 +200,7 @@ def test_info_without_an_mmu(bridge):
     bridge.poll()
     data = events(drain(bridge.printer), Event.INFO)[0].data
     assert data["mmu"] == {"enabled": False}
-    assert "slots" not in data
+    assert "slots" not in data and "tools" not in data
     assert "slot" not in bridge.telemetry()
 
 
