@@ -20,6 +20,9 @@ UNREACHABLE_GRACE = 30.0
 UNREACHABLE = "unreachable"
 
 ACTIVE_PRINT_STATES = {"printing", "paused"}
+# Connect states in which a print is still in progress. ATTENTION is a
+# paused print waiting for the user (an MMU error)
+IN_PRINT = {State.PRINTING, State.PAUSED, State.ATTENTION}
 END_PRINT_STATES = {
     "complete": State.FINISHED,
     "cancelled": State.STOPPED,
@@ -47,7 +50,7 @@ class StateTracker:
         self.restart_until = self.clock() + seconds
 
     def update(self, klippy_state: str, print_state: str, idle_state: str,
-               ready: bool) -> State:
+               ready: bool, mmu_error: bool = False) -> State:
         previous = self.last_print_state
         self.last_print_state = print_state
 
@@ -76,7 +79,9 @@ class StateTracker:
         if print_state == "printing":
             return State.PRINTING
         if print_state == "paused":
-            return State.PAUSED
+            # Happy Hare pauses the print itself on an MMU error; the stock
+            # MK3S shows that in Connect as ATTENTION
+            return State.ATTENTION if mmu_error else State.PAUSED
         if (print_state in END_PRINT_STATES and self.ended_at is not None
                 and self.clock() - self.ended_at < PRINT_END_HOLD):
             return END_PRINT_STATES[print_state]
@@ -203,7 +208,16 @@ def build_telemetry(status: Dict[str, Any], state: State, part_fan: str,
         if extras.get(key) is not None:
             data[key] = extras[key]
 
-    if state in (State.PRINTING, State.PAUSED):
+    slot = build_slot_telemetry(status.get("mmu", {}), extruder, part, hotend)
+    if slot is not None:
+        data["slot"] = slot
+        material = active_gate_material(status["mmu"])
+        if material:
+            # The filament in the extruder, rather than the Spoolman spool
+            extras = dict(extras, material=material)
+            data["material"] = material
+
+    if state in IN_PRINT:
         progress = status.get("display_status", {}).get("progress")
         if progress is None:
             progress = status.get("virtual_sdcard", {}).get("progress", 0.0)
@@ -219,3 +233,137 @@ def build_telemetry(status: Dict[str, Any], state: State, part_fan: str,
                             or material_from_metadata(meta))
 
     return data
+
+
+# --- MMU (Happy Hare) -------------------------------------------------------
+
+# Connect's MMU3 has 5 slots; slots are numbered from 1, gates from 0
+MMU_SLOTS = 5
+
+# Happy Hare's filament_pos values (mmu_constants.py)
+FILAMENT_POS_UNLOADED = 0
+FILAMENT_POS_HOMED_GATE = 1
+FILAMENT_POS_EXTRUDER_ENTRY = 7
+
+# Happy Hare's gate_status: -1 unknown, 0 empty, 1 available, 2 from buffer
+GATE_EMPTY = 0
+
+
+def mmu_enabled(mmu: Dict[str, Any]) -> bool:
+    return bool(mmu.get("enabled"))
+
+
+def active_slot(mmu: Dict[str, Any]) -> int:
+    """Connect's active slot: 1-5, or 0 when no filament is out of a gate
+    (PrusaLink reports the MMU's "no slot" 99 as 0 too)."""
+    gate = mmu.get("gate")
+    if not isinstance(gate, int) or not 0 <= gate < MMU_SLOTS:
+        return 0  # unknown (-1), bypass (-2), or a gate Connect can't show
+    pos = mmu.get("filament_pos")
+    if not isinstance(pos, int) or pos <= FILAMENT_POS_UNLOADED:
+        return 0
+    return gate + 1
+
+
+def _gate_value(mmu: Dict[str, Any], key: str, gate: int) -> Any:
+    values = mmu.get(key) or []
+    return values[gate] if gate < len(values) else None
+
+
+def active_gate_material(mmu: Dict[str, Any]) -> Optional[str]:
+    slot = active_slot(mmu) if mmu_enabled(mmu) else 0
+    if not slot:
+        return None
+    return _gate_value(mmu, "gate_material", slot - 1) or None
+
+
+def mmu_state_code(mmu: Dict[str, Any]) -> int:
+    """Happy Hare's action as one of the MMU progress codes PrusaLink sends
+    (its MMU_PROGRESS_MAP). 0 is "OK"; actions with no MMU counterpart
+    (heating, tip forming, purging) also report 0."""
+    action = mmu.get("action") or "Idle"
+    pos = mmu.get("filament_pos")
+    pos = pos if isinstance(pos, int) else -1
+    if action == "Loading":
+        if pos < FILAMENT_POS_HOMED_GATE:
+            return 5  # Feeding to FINDA
+        if pos < FILAMENT_POS_EXTRUDER_ENTRY:
+            return 6  # Feeding to extruder
+        return 7  # Feeding to nozzle
+    if action == "Loading Ext":
+        return 7  # Feeding to nozzle
+    if action == "Unloading":
+        if pos > FILAMENT_POS_HOMED_GATE:
+            return 3  # Unloading to FINDA
+        return 25  # Retract from FINDA
+    return MMU_ACTION_CODES.get(action, 0)
+
+
+MMU_ACTION_CODES = {
+    "Exiting Ext": 3,  # Unloading to FINDA
+    "Cutting Tip": 21,  # Performing cut
+    "Cutting Filament": 21,
+    "Homing": 26,
+    "Selecting": 18,  # Selecting fil. slot
+    "Checking": 5,  # Feeding to FINDA (gate checks)
+    "Preload": 5,
+}
+
+
+def build_slot_telemetry(mmu: Dict[str, Any], extruder: Dict[str, Any],
+                         part: Dict[str, Any], hotend: Dict[str, Any]
+                         ) -> Optional[Dict[str, Any]]:
+    """The "slot" telemetry PrusaLink sends for an MMU3, from Happy Hare.
+
+    Shape: {"active": n, "state": code, "1": {...}, ..., "5": {...}}. Each
+    slot has its material; the active one also gets the nozzle temperature
+    and fan speeds, like PrusaLink does.
+    """
+    if not mmu_enabled(mmu):
+        return None
+    active = active_slot(mmu)
+    data: Dict[str, Any] = {"active": active, "state": mmu_state_code(mmu)}
+    gates = min(int(mmu.get("num_gates") or MMU_SLOTS), MMU_SLOTS)
+    for gate in range(gates):
+        slot: Dict[str, Any] = {}
+        if _gate_value(mmu, "gate_status", gate) != GATE_EMPTY:
+            slot["material"] = _gate_value(mmu, "gate_material", gate) or None
+        if gate + 1 == active:
+            slot["temp"] = _round(extruder.get("temperature"))
+            slot["fan_hotend"] = _rpm(hotend)
+            slot["fan_print"] = _rpm(part)
+        data[str(gate + 1)] = slot
+    return data
+
+
+def mmu_error(mmu: Dict[str, Any]) -> Optional[str]:
+    """Happy Hare's reason for pausing the print on an MMU error, or None.
+
+    Happy Hare sets print_state "pause_locked" until the user unlocks or
+    resumes (MMU_UNLOCK / RESUME).
+    """
+    if not mmu_enabled(mmu) or mmu.get("print_state") != "pause_locked":
+        return None
+    return (mmu.get("reason_for_pause") or "MMU error").strip()
+
+
+# Happy Hare error messages -> Prusa MMU error codes (the "04xxx" codes
+# PrusaLink sends in SLOT_EVENT; Connect shows the matching help text).
+# Only clear matches are listed: a wrong code would show the wrong advice.
+MMU_ERROR_CODES = [
+    ("did not exit gate", "04102"),  # FINDA filament stuck
+    ("stuck in extruder", "04104"),  # FSENSOR filament stuck
+    ("toolhead sensor", "04103"),  # FSENSOR didn't trigger
+    ("extruder entr", "04108"),  # Loading to extruder failed
+    ("homing idler", "04125"),  # Idler homing failed
+    ("selector", "04116"),  # Selector move failed
+    ("already loaded", "04501"),  # Filament already loaded
+]
+
+
+def mmu_error_code(reason: str) -> Optional[str]:
+    text = reason.lower()
+    for needle, code in MMU_ERROR_CODES:
+        if needle in text:
+            return code
+    return None

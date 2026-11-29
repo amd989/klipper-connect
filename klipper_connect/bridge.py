@@ -23,8 +23,8 @@ from typing import Any, Dict, Optional
 from prusa.connect.printer import Printer
 from prusa.connect.printer.command import Command, CommandFailed
 from prusa.connect.printer.const import Command as CommandType
-from prusa.connect.printer.const import (GCODE_EXTENSIONS, Event, Source,
-                                         State)
+from prusa.connect.printer.const import (GCODE_EXTENSIONS, Event, MMUType,
+                                         Source, State)
 from prusa.connect.printer.util import make_fingerprint
 
 from . import __version__
@@ -34,8 +34,9 @@ from .downloads import (START_ENCRYPTED_DOWNLOAD, START_INLINE_DOWNLOAD,
                         DecryptingDownloadMgr, KlipperCommand,
                         encrypted_url, parse_block)
 from .moonraker import Moonraker, MoonrakerError
-from .state import (ACTIVE_PRINT_STATES, UNREACHABLE, StateTracker,
-                    build_telemetry, resample_mesh)
+from .state import (ACTIVE_PRINT_STATES, IN_PRINT, MMU_SLOTS, UNREACHABLE,
+                    StateTracker, build_telemetry, mmu_enabled, mmu_error,
+                    mmu_error_code, resample_mesh)
 
 # How often to refresh things that change slowly (spool, lifetime totals)
 EXTRAS_INTERVAL = 30.0
@@ -45,7 +46,7 @@ log = logging.getLogger("klipper-connect")
 # States in which Connect may start a new print
 STARTABLE = {State.IDLE, State.READY, State.FINISHED, State.STOPPED}
 # States in which a job (and its job_id) is still current
-JOB_STATES = {State.PRINTING, State.PAUSED, State.FINISHED, State.STOPPED}
+JOB_STATES = IN_PRINT | {State.FINISHED, State.STOPPED}
 
 
 KLIPPER_VERSION = re.compile(r"^v?(\d+\.\d+\.\d+)(?:-(\d+))?")
@@ -328,6 +329,8 @@ class Bridge:
         self._extras_at: Optional[float] = None
         self._mesh_key: Optional[str] = None
         self._file_info_sent: set = set()
+        # The MMU error last reported to Connect (Happy Hare's reason)
+        self._mmu_error: Optional[str] = None
 
         self._register_handlers()
 
@@ -360,7 +363,9 @@ class Bridge:
             "webhooks", "print_stats", "virtual_sdcard", "display_status",
             "extruder", "heater_bed", "toolhead", "gcode_move",
             "idle_timeout", "bed_mesh", self.cfg.part_fan,
-            self.cfg.hotend_fan
+            self.cfg.hotend_fan,
+            # Happy Hare; Klipper leaves out objects it doesn't have
+            "mmu",
         ]
 
     def _register_handlers(self):
@@ -422,18 +427,35 @@ class Bridge:
         p = self.printer
         try:
             version = self.mr.printer_info().get("software_version")
-            extruder = self.mr.query(["configfile"]).get(
-                "configfile", {}).get("settings", {}).get("extruder", {})
+            status = self.mr.query(["configfile", "mmu", "mmu_machine"])
         except MoonrakerError as err:
             log.debug("Printer info not available yet: %s", err)
             return False
+        extruder = status.get("configfile", {}).get("settings", {}).get(
+            "extruder", {})
         p.firmware = self.cfg.firmware_version or firmware_version(version)
         nozzle = extruder.get("nozzle_diameter")
         p.nozzle_diameter = float(nozzle) if nozzle is not None else None
+        self._set_mmu_info(status.get("mmu", {}),
+                           status.get("mmu_machine", {}))
         p.event_cb(**p.get_info())
-        log.info("Sent printer info: firmware %s, PrusaLink %s, nozzle %s",
-                 p.firmware, p.software, p.nozzle_diameter)
+        log.info("Sent printer info: firmware %s, PrusaLink %s, nozzle %s%s",
+                 p.firmware, p.software, p.nozzle_diameter,
+                 f", MMU (Happy Hare {p.mmu_fw})" if p.mmu_enabled else "")
         return True
+
+    def _set_mmu_info(self, mmu: Dict[str, Any], machine: Dict[str, Any]):
+        """Report Happy Hare's MMU to Connect as an MMU3, like PrusaLink
+        does for the stock MK3S with an MMU."""
+        p = self.printer
+        p.mmu_enabled = mmu_enabled(mmu)
+        p.mmu_type = MMUType.MMU3 if p.mmu_enabled else None
+        p.mmu_fw = (machine.get("happy_hare_version")
+                    if p.mmu_enabled else None)
+        gates = mmu.get("num_gates") or 0
+        if p.mmu_enabled and gates > MMU_SLOTS:
+            log.warning("The MMU has %d gates; Connect shows the first %d",
+                        gates, MMU_SLOTS)
 
     # --- polling / state ----------------------------------------------------
 
@@ -462,13 +484,22 @@ class Bridge:
         if "bed_mesh" in status:
             self._update_mesh(status["bed_mesh"])
 
+        mmu = status.get("mmu", {})
+        if (self.info_sent and klippy_state == "ready"
+                and mmu_enabled(mmu) != self.printer.mmu_enabled):
+            # MMU ENABLE=0/1: Connect shows or hides the MMU
+            log.info("MMU %s", "enabled" if mmu_enabled(mmu) else "disabled")
+            self.info_sent = self.send_info()
+        error = mmu_error(mmu)
+
         print_stats = status.get("print_stats", {})
         print_state = print_stats.get("state", "standby")
         filename = print_stats.get("filename") or None
         idle_state = status.get("idle_timeout", {}).get("state", "Idle")
 
         state = self.tracker.update(klippy_state, print_state, idle_state,
-                                    self.printer.ready)
+                                    self.printer.ready,
+                                    mmu_error=error is not None)
 
         new_job = False
         with self.lock:
@@ -484,7 +515,11 @@ class Bridge:
         changed = state != self.printer.state
         if changed:
             log.info("State %s -> %s", self.printer.state.value, state.value)
-            self.printer.set_state(state, Source.FIRMWARE)
+            if state == State.ATTENTION:
+                self.printer.set_state(state, Source.SLOT, reason=error)
+            else:
+                self.printer.set_state(state, Source.FIRMWARE)
+        self._report_mmu_error(error if state == State.ATTENTION else None)
         if new_job:
             self._send_job_info()
         if self.webcam:
@@ -494,6 +529,18 @@ class Bridge:
                                      State.STOPPED):
                 self.webcam.snap()
         return state
+
+    def _report_mmu_error(self, error: Optional[str]):
+        """Send a SLOT_EVENT for a new MMU error, like PrusaLink does."""
+        if error == self._mmu_error:
+            return
+        self._mmu_error = error
+        if error is None:
+            return
+        log.warning("MMU error: %s", error.replace("\n", " "))
+        code = mmu_error_code(error)
+        if code:
+            self.printer.event_cb(Event.SLOT_EVENT, Source.SLOT, code=code)
 
     def _begin_job(self, filename: str):
         job_id = self.jobs.begin(filename, resuming=self.first_poll)
@@ -659,7 +706,7 @@ class Bridge:
         """OS path of the file being printed (the SDK won't overwrite it)."""
         with self.lock:
             job = self.job
-        if job and self.printer.state in (State.PRINTING, State.PAUSED):
+        if job and self.printer.state in IN_PRINT:
             return os.path.abspath(self.os_path(job.filename))
         return None
 
@@ -697,7 +744,7 @@ class Bridge:
         return {"source": Source.CONNECT}
 
     def cmd_stop_print(self, caller: Command) -> Dict[str, Any]:
-        self._require({State.PRINTING, State.PAUSED}, "stop")
+        self._require(IN_PRINT, "stop")
         self.mr.cancel()
         return {"source": Source.CONNECT}
 
@@ -707,7 +754,9 @@ class Bridge:
         return {"source": Source.CONNECT}
 
     def cmd_resume_print(self, caller: Command) -> Dict[str, Any]:
-        self._require({State.PAUSED}, "resume")
+        # From ATTENTION too: Happy Hare's RESUME continues after an MMU
+        # error once it's fixed
+        self._require({State.PAUSED, State.ATTENTION}, "resume")
         self.mr.resume()
         return {"source": Source.CONNECT}
 
@@ -719,9 +768,9 @@ class Bridge:
             raise CommandFailed("Empty G-code")
         self._require({
             State.IDLE, State.READY, State.BUSY, State.FINISHED,
-            State.STOPPED, State.PAUSED, State.PRINTING
+            State.STOPPED, State.PAUSED, State.PRINTING, State.ATTENTION
         }, "run G-code")
-        if self.printer.state not in (State.PRINTING, State.PAUSED):
+        if self.printer.state not in IN_PRINT:
             script = self.translate_gcode(script)
         self.mr.gcode(script)
         return {"source": Source.CONNECT}
@@ -747,7 +796,7 @@ class Bridge:
     def _filament(self, caller: Command, macro: str) -> Dict[str, Any]:
         self._require({
             State.IDLE, State.READY, State.FINISHED, State.STOPPED,
-            State.PAUSED
+            State.PAUSED, State.ATTENTION
         }, "change filament")
         kwargs = caller.kwargs or {}
         temp = kwargs.get("nozzle_temperature")
@@ -775,7 +824,7 @@ class Bridge:
     def _printing_path(self) -> Optional[str]:
         with self.lock:
             job = self.job
-        if job and self.printer.state in (State.PRINTING, State.PAUSED):
+        if job and self.printer.state in IN_PRINT:
             return self.to_connect(job.filename)
         return None
 

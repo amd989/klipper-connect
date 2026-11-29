@@ -42,7 +42,7 @@ flowchart LR
 
 | In Prusa Connect | Comes from / goes to |
 |---|---|
-| Printer state (idle, printing, paused, finished, stopped, busy, error) | `print_stats`, `idle_timeout`, Klippy state |
+| Printer state (idle, printing, paused, attention, finished, stopped, busy, error) | `print_stats`, `idle_timeout`, Klippy state |
 | Temperatures, targets, position, fan RPM/power, speed, flow | `extruder`, `heater_bed`, `toolhead`, `gcode_move`, fans |
 | Progress, time printing, time remaining | `display_status`, `print_stats`, file metadata |
 | Start / pause / resume / stop | `printer/print/*` |
@@ -51,7 +51,8 @@ flowchart LR
 | File list with thumbnails, upload from Connect, delete, create folder | the `gcodes` folder |
 | "Print after upload" | starts the print once the download finishes |
 | Load / unload filament | `LOAD_FILAMENT` / `UNLOAD_FILAMENT` macros |
-| Loaded material | the active [Spoolman](#spoolman) spool |
+| Loaded material | the active [Spoolman](#spoolman) spool, or the loaded MMU gate |
+| MMU3: slots, active slot, MMU errors | [Happy Hare](#mmu-happy-hare) |
 | Print history and statistics | jobs Connect sees, plus Moonraker's lifetime totals |
 | Bed mesh | Klipper's `bed_mesh`, sent after each leveling |
 | Reset printer | `FIRMWARE_RESTART` (shown as busy while Klipper restarts) |
@@ -235,6 +236,34 @@ Only the material type is sent. Connect's own spool library (consumed
 grams, colour, tags) is separate: the printer connection can't select a
 Connect spool or update it. Spoolman keeps tracking usage through Moonraker
 as usual; klipper-connect only reads from it.
+
+### MMU (Happy Hare)
+
+With [Happy Hare](https://github.com/moggieuk/Happy-Hare) installed and
+enabled, klipper-connect reports the MMU the way PrusaLink reports an MMU3 on
+a stock MK3S. Nothing needs configuring; it's picked up from Klipper's `mmu`
+object.
+
+- **Printer info:** MMU3 with 5 slots, with Happy Hare's version as the MMU
+  firmware. `MMU ENABLE=0` / `ENABLE=1` hides or shows it in Connect.
+- **Slots:** each gate's material, from Happy Hare's gate map (which can
+  come from Spoolman). Empty gates have none. Gates 1–5 in Connect are Happy
+  Hare's gates 0–4; an MMU with more than 5 gates only shows the first 5.
+- **Active slot:** the gate whose filament is out of the MMU, with the
+  nozzle temperature and fans, as PrusaLink sends them. Connect's loaded
+  material is that gate's material (rather than the active Spoolman spool).
+- **MMU progress:** Happy Hare's current action (loading, unloading,
+  homing, cutting…) as the matching MMU progress step.
+- **Errors:** when Happy Hare pauses a print for an MMU problem, the printer
+  shows as *attention* in Connect, with Happy Hare's reason. Clear matches
+  (toolhead sensor didn't trigger, filament stuck in the gate, selector or
+  idler failure…) also send the Prusa MMU error code, so Connect shows its
+  help text; other errors show only as attention. Fix it on the printer,
+  then resume from Connect or Mainsail.
+
+Connect's slot commands (`SLOT_ACTION`) aren't handled. The stock MK3S
+doesn't handle them either, so this matches what Connect offers for a
+PrusaLink printer with an MMU.
 
 ### Prusa MINI
 
